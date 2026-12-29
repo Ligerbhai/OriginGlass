@@ -2,6 +2,11 @@
 
 OriginOS 7-style **Liquid Glass Notification Blur** for budget **Vivo / iQOO** phones running **OriginOS 6 (Android 16)** — **No Root Required** (powered by **Shizuku**).
 
+## Download APK (v1.0.0)
+- **[Download OriginGlass-v1.0.0.apk (9.6 MB)](https://github.com/Ligerbhai/OriginGlass/raw/main/releases/OriginGlass-v1.0.0.apk)**
+- Signed with **APK Signature Scheme v1 + v2 + v3** (verified, zipaligned).
+- **Zero `INTERNET` permission** — 100% offline, private, no telemetry.
+
 ## Features
 - **Real-Time Dual Blur Engine**
   - **Native GPU Blur (`FLAG_BLUR_BEHIND`)**: Zero-latency SurfaceFlinger cross-window blur behind the notification shade.
