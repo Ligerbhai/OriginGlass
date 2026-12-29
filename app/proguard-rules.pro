@@ -1,0 +1,3 @@
+-keep class com.originglass.blur.shizuku.ShellService { *; }
+-keep interface com.originglass.blur.IShellService { *; }
+-keep class rikka.shizuku.** { *; }

@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">OriginGlass</string>
+    <string name="channel_service_name">Liquid Glass Shade Service</string>
+    <string name="channel_service_desc">Keeps the OriginOS 7-style top-edge blur shade trigger active.</string>
+    <string name="notification_listener_label">OriginGlass Notification Feed</string>
+    <string name="accessibility_service_label">OriginGlass Top Overlay (No Screen Read)</string>
+    <string name="accessibility_service_description">Used only to place the Liquid Glass notification shade trigger above the status bar. Reads zero screen content.</string>
+    <string name="qs_tile_label">OriginGlass</string>
+</resources>
