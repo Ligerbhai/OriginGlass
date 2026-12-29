@@ -1,34 +1,24 @@
 package com.originglass.blur.ui
 
-import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.Color
-import android.graphics.RenderEffect
-import android.graphics.Shader
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
-import android.net.Uri
-import android.os.Build
 import android.os.Bundle
-import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.ContextCompat
-import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -38,41 +28,34 @@ import com.originglass.blur.core.AppPrefs
 import com.originglass.blur.core.DeviceDiagnostics
 import com.originglass.blur.glass.AuroraBackdropView
 import com.originglass.blur.glass.GlassHelper
-import com.originglass.blur.notifications.NotificationFeedService
-import com.originglass.blur.shade.GlassShadeService
-import com.originglass.blur.shade.ShadeAccessibilityService
 import com.originglass.blur.shizuku.NativeBlurTweaks
 import com.originglass.blur.shizuku.ShizukuBridge
-import com.originglass.blur.shizuku.TweakDef
+import com.originglass.blur.shizuku.SystemTweak
 
 class MainActivity : AppCompatActivity() {
 
-    private enum class Tab { HOME, STUDIO, TWEAKS, DIAG }
+    private enum class Tab { SYSTEM, TWEAKS, DIAG }
 
-    private var currentTab = Tab.HOME
+    private var currentTab = Tab.SYSTEM
     private lateinit var rootFrame: FrameLayout
     private lateinit var auroraBackdrop: AuroraBackdropView
-    private lateinit var pageContainer: FrameLayout
+    private lateinit var mainCol: LinearLayout
     private lateinit var scrollView: ScrollView
     private lateinit var contentHost: LinearLayout
     private lateinit var dockContainer: LinearLayout
     private lateinit var topBarTitle: TextView
     private lateinit var topBarSubtitle: TextView
-    private lateinit var previewChip: TextView
 
-    private var inAppPreviewOverlay: View? = null
+    private var liveValues: Map<String, String?> = emptyMap()
     private var lastScanOutput: String = ""
-    private var topInsetPx = 0
-    private var bottomInsetPx = 0
+    private var busy = false
 
-    private val notifPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { renderCurrentTab() }
-
-    private val shizukuListener: (ShizukuBridge.Status) -> Unit = {
+    private val shizukuListener: (ShizukuBridge.Status) -> Unit = { status ->
         runOnUiThread {
             updateTopSubtitle()
-            if (currentTab == Tab.HOME || currentTab == Tab.TWEAKS || currentTab == Tab.DIAG) {
+            if (status == ShizukuBridge.Status.READY) {
+                refreshLiveValues()
+            } else {
                 renderCurrentTab()
             }
         }
@@ -80,21 +63,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        window.statusBarColor = Color.TRANSPARENT
-        window.navigationBarColor = Color.TRANSPARENT
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
+        )
         lastScanOutput = AppPrefs.lastScanReport
-
-        onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                if (inAppPreviewOverlay != null) {
-                    dismissInAppPreview()
-                } else {
-                    isEnabled = false
-                    onBackPressedDispatcher.onBackPressed()
-                }
-            }
-        })
 
         buildShell()
         applyWindowInsets()
@@ -106,7 +79,8 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         ShizukuBridge.refreshStatus(autoBind = true)
         updateTopSubtitle()
-        renderCurrentTab()
+        if (ShizukuBridge.isReady()) refreshLiveValues()
+        else renderCurrentTab()
     }
 
     override fun onDestroy() {
@@ -114,25 +88,25 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    private fun refreshLiveValues() {
+        NativeBlurTweaks.readAllCurrent { values ->
+            liveValues = values
+            renderCurrentTab()
+        }
+    }
+
     private fun buildShell() {
         val dark = AppPrefs.darkGlass
         rootFrame = FrameLayout(this)
 
-        auroraBackdrop = AuroraBackdropView(this).apply {
-            setDarkTheme(dark)
-        }
-        rootFrame.addView(auroraBackdrop, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT
-        ))
+        auroraBackdrop = AuroraBackdropView(this).apply { setDarkTheme(dark) }
+        rootFrame.addView(
+            auroraBackdrop,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
 
-        pageContainer = FrameLayout(this)
+        mainCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        val mainCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-
-        // Crisp OriginOS 7 Header
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -161,15 +135,12 @@ class MainActivity : AppCompatActivity() {
         titleCol.addView(topBarTitle)
         titleCol.addView(topBarSubtitle)
 
-        previewChip = UiBuilders.pillButton(
-            this,
-            "Preview",
-            primary = false,
-            dark = dark
-        ) { showInAppBlurPreview() }
-
+        val refreshBtn = UiBuilders.pillButton(this, "Refresh", primary = false, dark = dark) {
+            ShizukuBridge.refreshStatus(autoBind = true)
+            if (ShizukuBridge.isReady()) refreshLiveValues() else renderCurrentTab()
+        }
         header.addView(titleCol)
-        header.addView(previewChip)
+        header.addView(refreshBtn)
         mainCol.addView(header)
 
         scrollView = ScrollView(this).apply {
@@ -185,22 +156,16 @@ class MainActivity : AppCompatActivity() {
                 GlassHelper.dpInt(this@MainActivity, 110f)
             )
         }
-        scrollView.addView(contentHost, ViewGroup.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ))
-        mainCol.addView(scrollView, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            0,
-            1f
-        ))
+        scrollView.addView(
+            contentHost,
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        mainCol.addView(scrollView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        rootFrame.addView(
+            mainCol,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
 
-        pageContainer.addView(mainCol, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT
-        ))
-
-        // Floating OriginOS 7 Liquid Glass Bottom Dock
         dockContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -224,12 +189,7 @@ class MainActivity : AppCompatActivity() {
             val hm = GlassHelper.dpInt(this@MainActivity, 16f)
             setMargins(hm, 0, hm, GlassHelper.dpInt(this@MainActivity, 18f))
         }
-        pageContainer.addView(dockContainer, dockLp)
-
-        rootFrame.addView(pageContainer, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT
-        ))
+        rootFrame.addView(dockContainer, dockLp)
 
         setContentView(rootFrame)
         updateSystemBarsAppearance()
@@ -240,12 +200,9 @@ class MainActivity : AppCompatActivity() {
     private fun applyWindowInsets() {
         ViewCompat.setOnApplyWindowInsetsListener(rootFrame) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            topInsetPx = bars.top
-            bottomInsetPx = bars.bottom
-            val mainCol = pageContainer.getChildAt(0)
-            mainCol.setPadding(0, topInsetPx, 0, 0)
+            mainCol.setPadding(0, bars.top, 0, 0)
             val dockLp = dockContainer.layoutParams as FrameLayout.LayoutParams
-            dockLp.bottomMargin = bottomInsetPx + GlassHelper.dpInt(this, 14f)
+            dockLp.bottomMargin = bars.bottom + GlassHelper.dpInt(this, 14f)
             dockContainer.layoutParams = dockLp
             insets
         }
@@ -260,27 +217,23 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateTopSubtitle() {
         val shizukuText = when (ShizukuBridge.status) {
-            ShizukuBridge.Status.READY -> "Shizuku ready (uid ${ShizukuBridge.getBoundUid()})"
+            ShizukuBridge.Status.READY -> "Shizuku active (uid ${ShizukuBridge.getBoundUid()})"
             ShizukuBridge.Status.BINDING -> "Connecting to Shizuku..."
             ShizukuBridge.Status.NEEDS_PERMISSION -> "Shizuku permission needed"
-            ShizukuBridge.Status.NOT_RUNNING -> "Shizuku installed, start service"
-            ShizukuBridge.Status.NOT_INSTALLED -> "No-root • Install Shizuku for full mode"
+            ShizukuBridge.Status.NOT_RUNNING -> "Start Shizuku service"
+            ShizukuBridge.Status.NOT_INSTALLED -> "Install Shizuku (no root)"
         }
-        topBarSubtitle.text = "OriginOS 6 Blur Engine • $shizukuText"
+        topBarSubtitle.text = "v2.0 System-Level • $shizukuText"
     }
 
     private fun rebuildDock() {
         val dark = AppPrefs.darkGlass
         dockContainer.removeAllViews()
-        val accent = GlassHelper.resolveTintColor(this, AppPrefs.glassPreset)
-
         val entries = listOf(
-            Triple(Tab.HOME, "Home", R.drawable.ic_home),
-            Triple(Tab.STUDIO, "Studio", R.drawable.ic_tune),
+            Triple(Tab.SYSTEM, "System", R.drawable.ic_home),
             Triple(Tab.TWEAKS, "Tweaks", R.drawable.ic_bolt),
             Triple(Tab.DIAG, "Diag", R.drawable.ic_diag)
         )
-
         for ((tab, label, iconRes) in entries) {
             val active = tab == currentTab
             val item = LinearLayout(this).apply {
@@ -290,7 +243,7 @@ class MainActivity : AppCompatActivity() {
                 setPadding(GlassHelper.dpInt(this@MainActivity, 6f), vp, GlassHelper.dpInt(this@MainActivity, 6f), vp)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 if (active) {
-                    background = GlassHelper.makePillGlass(this@MainActivity, active = true, dark = dark, accentColor = accent)
+                    background = GlassHelper.makePillGlass(this@MainActivity, active = true, dark = dark)
                 }
                 GlassHelper.attachSpringPress(this, 0.93f)
                 setOnClickListener {
@@ -325,510 +278,350 @@ class MainActivity : AppCompatActivity() {
     private fun renderCurrentTab() {
         contentHost.removeAllViews()
         when (currentTab) {
-            Tab.HOME -> buildHomeTab()
-            Tab.STUDIO -> buildStudioTab()
+            Tab.SYSTEM -> buildSystemTab()
             Tab.TWEAKS -> buildTweaksTab()
             Tab.DIAG -> buildDiagTab()
         }
     }
 
     // -------------------------------------------------------------------------
-    // TAB 1: HOME
+    // TAB 1: SYSTEM (PURE SYSTEM-LEVEL BLUR — NO SEPARATE CONTROL CENTER)
     // -------------------------------------------------------------------------
-    private fun buildHomeTab() {
+    private fun buildSystemTab() {
         val dark = AppPrefs.darkGlass
-        val accent = GlassHelper.resolveTintColor(this, AppPrefs.glassPreset)
         val info = DeviceDiagnostics.collect(this)
-        val overlayGranted = Settings.canDrawOverlays(this) || ShadeAccessibilityService.isEnabled()
-        val serviceActive = GlassShadeService.instance != null && AppPrefs.shadeEnabled
+        val ready = ShizukuBridge.isReady()
 
-        // Hero Glass Card
+        // Hero Card
         val hero = UiBuilders.glassCard(this, dark, elevated = true, padDp = 18f)
-        val badgesRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        badgesRow.addView(
+        val badgeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        badgeRow.addView(
             UiBuilders.badge(
                 this,
-                if (serviceActive) "SHADE ACTIVE" else "READY TO START",
-                if (serviceActive) Color.rgb(16, 185, 129) else Color.rgb(59, 130, 246),
+                if (ready) "SHIZUKU UID ${ShizukuBridge.getBoundUid()}" else "SETUP SHIZUKU",
+                if (ready) Color.rgb(16, 185, 129) else Color.rgb(245, 158, 11),
                 dark
             )
         )
-        badgesRow.addView(View(this).apply {
+        badgeRow.addView(View(this).apply {
             layoutParams = LinearLayout.LayoutParams(GlassHelper.dpInt(this@MainActivity, 8f), 1)
         })
-        badgesRow.addView(
+        badgeRow.addView(
             UiBuilders.badge(
                 this,
-                if (info.crossWindowBlurEnabled) "GPU Blur ON" else "Frost Fallback",
+                if (info.crossWindowBlurEnabled) "GPU Blur ON" else "GPU Blur Locked",
                 if (info.crossWindowBlurEnabled) Color.rgb(6, 182, 212) else Color.rgb(245, 158, 11),
                 dark
             )
         )
-        hero.addView(badgesRow)
+        hero.addView(badgeRow)
 
         hero.addView(TextView(this).apply {
-            text = "Liquid Glass Notification Blur"
+            text = "Native OriginOS System Blur"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setTextColor(GlassHelper.primaryTextColor(dark))
             setPadding(0, GlassHelper.dpInt(this@MainActivity, 12f), 0, 0)
         })
         hero.addView(TextView(this).apply {
-            text = "Brings OriginOS 7-style frosted blur to budget OriginOS 6 phones without root — combining native Shizuku blur flags with a live Liquid Glass notification shade."
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            text = "No separate control center overlay. OriginGlass v2 writes Vivo's real system flags (realtime_blur_state, launcher_widget_support_blur, disable_window_blurs) directly via Shizuku to enable native blur in your built-in OriginOS Control Center & widgets."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.8f)
             setLineSpacing(GlassHelper.dp(this@MainActivity, 2.5f), 1f)
             setTextColor(GlassHelper.secondaryTextColor(dark))
             setPadding(0, GlassHelper.dpInt(this@MainActivity, 6f), 0, GlassHelper.dpInt(this@MainActivity, 16f))
         })
 
-        val ctaRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        val toggleBtn = UiBuilders.pillButton(
-            this,
-            if (serviceActive) "Stop Shade Service" else "Start Glass Shade",
-            primary = true,
-            dark = dark,
-            accent = if (serviceActive) Color.rgb(239, 68, 68) else accent
-        ) {
-            if (serviceActive) {
-                GlassShadeService.stop(this)
-                AppPrefs.shadeEnabled = false
-                toast("OriginGlass shade paused")
-                contentHost.postDelayed({ renderCurrentTab() }, 180)
-            } else {
-                if (!overlayGranted) {
-                    toast("Grant Display Over Other Apps first")
-                    openOverlaySettings()
-                } else {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                        ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-                        != PackageManager.PERMISSION_GRANTED
-                    ) {
-                        notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                    }
-                    AppPrefs.shadeEnabled = true
-                    GlassShadeService.start(this)
-                    toast("Top-edge Liquid Glass trigger is active!")
-                    contentHost.postDelayed({ renderCurrentTab() }, 220)
-                }
+        val primaryBtn = if (ready) {
+            UiBuilders.pillButton(
+                this,
+                if (busy) "Applying..." else "Enable Native System Blur",
+                primary = true,
+                dark = dark
+            ) {
+                if (busy) return@pillButton
+                MaterialAlertDialogBuilder(this)
+                    .setTitle("Apply System Blur Pack")
+                    .setMessage(
+                        "This saves your original values first, then writes:\n" +
+                            "• system.realtime_blur_state = 1\n" +
+                            "• secure.launcher_widget_support_blur = 1\n" +
+                            "• global.disable_window_blurs = 0\n" +
+                            "• global.accessibility_reduce_transparency = 0\n\n" +
+                            "Reload SystemUI & Launcher after applying? (Brief screen flash; Vivo may refresh wallpaper/AOD.)"
+                    )
+                    .setPositiveButton("Apply + Reload") { _, _ -> runApplyCore(true) }
+                    .setNeutralButton("Apply Only") { _, _ -> runApplyCore(false) }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+        } else {
+            val label = when (ShizukuBridge.status) {
+                ShizukuBridge.Status.NEEDS_PERMISSION -> "Grant Shizuku Permission"
+                ShizukuBridge.Status.NOT_RUNNING -> "Open Shizuku to Start"
+                ShizukuBridge.Status.BINDING -> "Connecting to Shizuku..."
+                else -> "How to Setup Shizuku"
+            }
+            UiBuilders.pillButton(this, label, primary = true, dark = dark) {
+                handleShizukuAction(ShizukuBridge.status)
             }
         }
-        toggleBtn.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-            marginEnd = GlassHelper.dpInt(this@MainActivity, 8f)
-        }
+        primaryBtn.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        hero.addView(primaryBtn)
 
-        val testBtn = UiBuilders.pillButton(
-            this,
-            "Test Blur",
-            primary = false,
-            dark = dark
-        ) {
-            if (overlayGranted) {
-                GlassShadeService.openShade(this)
-            } else {
-                showInAppBlurPreview()
+        if (ready) {
+            val reloadRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = GlassHelper.dpInt(this@MainActivity, 10f) }
             }
+            val sysUiBtn = UiBuilders.pillButton(this, "Reload SystemUI", primary = false, dark = dark) {
+                NativeBlurTweaks.restartPackage(NativeBlurTweaks.PKG_SYSTEMUI, "SystemUI") { _, msg -> toast(msg) }
+            }
+            sysUiBtn.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = GlassHelper.dpInt(this@MainActivity, 8f)
+            }
+            val launchBtn = UiBuilders.pillButton(this, "Reload Launcher", primary = false, dark = dark) {
+                NativeBlurTweaks.restartPackage(NativeBlurTweaks.PKG_LAUNCHER, "Launcher") { _, msg -> toast(msg) }
+            }
+            launchBtn.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            reloadRow.addView(sysUiBtn)
+            reloadRow.addView(launchBtn)
+            hero.addView(reloadRow)
         }
-
-        ctaRow.addView(toggleBtn)
-        ctaRow.addView(testBtn)
-        hero.addView(ctaRow)
         contentHost.addView(hero)
 
-        // Setup Checklist Card
-        contentHost.addView(UiBuilders.sectionLabel(this, "No-Root Setup Checklist", dark))
-        val permsCard = UiBuilders.glassCard(this, dark, padDp = 16f)
-
-        val shizukuStatus = ShizukuBridge.status
-        val shizukuLabel = when (shizukuStatus) {
-            ShizukuBridge.Status.READY -> "Connected (uid ${ShizukuBridge.getBoundUid()})"
-            ShizukuBridge.Status.BINDING -> "Binding"
-            ShizukuBridge.Status.NEEDS_PERMISSION -> "Permission needed"
-            ShizukuBridge.Status.NOT_RUNNING -> "Not started"
-            ShizukuBridge.Status.NOT_INSTALLED -> "Not installed"
-        }
-        val shizukuAction = when (shizukuStatus) {
-            ShizukuBridge.Status.READY -> "OK"
-            ShizukuBridge.Status.NEEDS_PERMISSION -> "Grant"
-            ShizukuBridge.Status.NOT_RUNNING -> "Open"
-            ShizukuBridge.Status.NOT_INSTALLED -> "Guide"
-            ShizukuBridge.Status.BINDING -> "Wait"
-        }
-
-        permsCard.addView(
-            UiBuilders.permissionRow(
-                this,
-                "Shizuku Access",
-                "Enables native blur flags, frost capture & QS toggles",
-                shizukuLabel,
-                shizukuStatus == ShizukuBridge.Status.READY,
-                dark,
-                shizukuAction
-            ) { handleShizukuAction(shizukuStatus) }
+        // Live Native Flag Status Card
+        contentHost.addView(UiBuilders.sectionLabel(this, "Live System Flags", dark))
+        val statusCard = UiBuilders.glassCard(this, dark, padDp = 16f)
+        val coreItems = listOf(
+            Triple("realtime_blur_state", "Stock Control Center & Shade Blur", "1"),
+            Triple("launcher_widget_support_blur", "OriginOS Home Widgets Blur", "1"),
+            Triple("disable_window_blurs", "Cross-Window GPU Blur (0 = ON)", "0"),
+            Triple("accessibility_reduce_transparency", "Glass Transparency (0 = ON)", "0")
         )
-        permsCard.addView(UiBuilders.divider(this, dark))
-
-        permsCard.addView(
-            UiBuilders.permissionRow(
-                this,
-                "Display Over Other Apps",
-                "Needed to show the pull-down Liquid Glass shade",
-                if (Settings.canDrawOverlays(this)) "Allowed" else "Missing",
-                Settings.canDrawOverlays(this),
-                dark,
-                if (Settings.canDrawOverlays(this)) "Manage" else "Allow"
-            ) { openOverlaySettings() }
-        )
-        permsCard.addView(UiBuilders.divider(this, dark))
-
-        val notifGranted = NotificationFeedService.isPermissionGranted(this)
-        permsCard.addView(
-            UiBuilders.permissionRow(
-                this,
-                "Notification Access",
-                "Shows real WhatsApp/app notifications inside glass cards",
-                if (notifGranted) "Allowed" else "Missing",
-                notifGranted,
-                dark,
-                if (notifGranted) "Manage" else "Allow"
-            ) {
-                startActivitySafe(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        coreItems.forEachIndexed { idx, (key, subtitle, desired) ->
+            val current = liveValues[key] ?: when (key) {
+                "realtime_blur_state" -> info.realtimeBlurSetting
+                "launcher_widget_support_blur" -> info.widgetBlurSetting
+                "disable_window_blurs" -> info.disableWindowBlursSetting
+                else -> info.reduceTransparencySetting
             }
-        )
-        permsCard.addView(UiBuilders.divider(this, dark))
-
-        val a11yGranted = ShadeAccessibilityService.isEnabled()
-        permsCard.addView(
-            UiBuilders.permissionRow(
-                this,
-                "Top Overlay (Optional)",
-                "Places trigger above OriginOS status bar • reads zero content",
-                if (a11yGranted) "Enabled" else "Optional",
-                a11yGranted,
-                dark,
-                if (a11yGranted) "Manage" else "Enable"
-            ) {
-                startActivitySafe(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            val isOn = current == desired
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, GlassHelper.dpInt(this@MainActivity, 4f), 0, GlassHelper.dpInt(this@MainActivity, 4f))
             }
-        )
-        contentHost.addView(permsCard)
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = GlassHelper.dpInt(this@MainActivity, 8f)
+                }
+            }
+            col.addView(TextView(this).apply {
+                text = subtitle
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(GlassHelper.primaryTextColor(dark))
+            })
+            col.addView(TextView(this).apply {
+                text = key
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.MONOSPACE
+                setTextColor(GlassHelper.subtleTextColor(dark))
+            })
+            row.addView(col)
+            row.addView(
+                UiBuilders.badge(
+                    this,
+                    if (isOn) "ON ($current)" else current.ifBlank { "not set" },
+                    if (isOn) Color.rgb(16, 185, 129) else Color.rgb(148, 163, 184),
+                    dark
+                )
+            )
+            statusCard.addView(row)
+            if (idx != coreItems.lastIndex) statusCard.addView(UiBuilders.divider(this, dark))
+        }
+        contentHost.addView(statusCard)
 
-        // OriginOS 6 Battery Tip Card
-        contentHost.addView(UiBuilders.sectionLabel(this, "OriginOS 6 Stability Tips", dark))
-        val tipCard = UiBuilders.glassCard(this, dark, padDp = 16f)
-        tipCard.addView(TextView(this).apply {
-            text = "Keep Vivo from pausing the shade"
+        // Honest Technical Reality Note
+        contentHost.addView(UiBuilders.sectionLabel(this, "Important Note (No Root)", dark))
+        val noteCard = UiBuilders.glassCard(this, dark, padDp = 16f)
+        noteCard.addView(TextView(this).apply {
+            text = "How far no-root can go on OriginOS 6"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setTextColor(GlassHelper.primaryTextColor(dark))
         })
-        tipCard.addView(TextView(this).apply {
-            text = "1. App info → Battery → Allow high background power usage / Unrestricted\n" +
-                "2. Enable Autostart for OriginGlass (and Shizuku)\n" +
-                "3. Lock OriginGlass card in Recents so swipe-down always responds instantly."
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setLineSpacing(GlassHelper.dp(this@MainActivity, 3f), 1f)
-            setTextColor(GlassHelper.secondaryTextColor(dark))
-            setPadding(0, GlassHelper.dpInt(this@MainActivity, 6f), 0, 0)
-        })
-        val privacyPill = TextView(this).apply {
-            text = "100% Offline • No INTERNET permission • Zero telemetry"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setTextColor(Color.rgb(52, 211, 153))
-            setPadding(0, GlassHelper.dpInt(this@MainActivity, 10f), 0, 0)
-        }
-        tipCard.addView(privacyPill)
-        contentHost.addView(tipCard)
-    }
-
-    // -------------------------------------------------------------------------
-    // TAB 2: STUDIO (LIVE BLUR & LIQUID GLASS CUSTOMIZER)
-    // -------------------------------------------------------------------------
-    private fun buildStudioTab() {
-        val dark = AppPrefs.darkGlass
-        val accent = GlassHelper.resolveTintColor(this, AppPrefs.glassPreset)
-
-        // Live Interactive Mini Preview Card
-        val previewShell = FrameLayout(this).apply {
-            background = GradientDrawable().apply {
-                cornerRadius = GlassHelper.dp(this@MainActivity, 24f)
-                setColor(if (dark) Color.rgb(10, 16, 32) else Color.rgb(218, 232, 252))
-            }
-            clipToOutline = true
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                GlassHelper.dpInt(this@MainActivity, 148f)
-            ).apply { bottomMargin = GlassHelper.dpInt(this@MainActivity, 14f) }
-        }
-        val previewBg = AuroraBackdropView(this).apply {
-            setDarkTheme(dark)
-        }
-        previewShell.addView(previewBg, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT
-        ))
-        val sampleCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = GlassHelper.makeCardGlass(this@MainActivity, elevated = true)
-            val p = GlassHelper.dpInt(this@MainActivity, 14f)
-            setPadding(p, p, p, p)
-        }
-        sampleCard.addView(TextView(this).apply {
-            text = "OriginGlass • Live Preview"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setTextColor(GlassHelper.secondaryTextColor(dark))
-        })
-        sampleCard.addView(TextView(this).apply {
-            text = "OriginOS 7 Liquid Glass"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(GlassHelper.primaryTextColor(dark))
-            setPadding(0, GlassHelper.dpInt(this@MainActivity, 4f), 0, 0)
-        })
-        sampleCard.addView(TextView(this).apply {
-            text = "Drag the sliders below — changes apply live to your notification shade!"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setTextColor(GlassHelper.secondaryTextColor(dark))
-            setPadding(0, GlassHelper.dpInt(this@MainActivity, 3f), 0, 0)
-        })
-        previewShell.addView(sampleCard, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.CENTER
-        ).apply {
-            val m = GlassHelper.dpInt(this@MainActivity, 16f)
-            setMargins(m, 0, m, 0)
-        })
-        contentHost.addView(previewShell)
-
-        fun refreshPreviewStyle() {
-            UiBuilders.updateGlassSurface(sampleCard, this, elevated = true)
-            val r = (AppPrefs.blurIntensity / 4f).coerceIn(0f, 25f)
-            previewBg.setRenderEffect(
-                if (r > 0.5f && AppPrefs.blurMode != AppPrefs.BlurMode.TINT_ONLY)
-                    RenderEffect.createBlurEffect(r, r, Shader.TileMode.CLAMP)
-                else null
-            )
-        }
-        refreshPreviewStyle()
-
-        // Blur Mode
-        contentHost.addView(UiBuilders.sectionLabel(this, "Blur Engine", dark))
-        val modeCard = UiBuilders.glassCard(this, dark)
-        modeCard.addView(
-            UiBuilders.chipRow(
-                this,
-                AppPrefs.BlurMode.entries.map { it.id to it.label },
-                AppPrefs.blurMode.id,
-                dark,
-                accent
-            ) { id ->
-                AppPrefs.blurMode = AppPrefs.BlurMode.fromId(id)
-                refreshPreviewStyle()
-            }
-        )
-        modeCard.addView(TextView(this).apply {
-            text = "Auto uses zero-latency GPU blur (FLAG_BLUR_BEHIND) when supported, and falls back to transient in-RAM Shizuku Frost Blur if Vivo locked SurfaceFlinger blur."
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setTextColor(GlassHelper.subtleTextColor(dark))
-            setPadding(0, GlassHelper.dpInt(this@MainActivity, 4f), 0, 0)
-        })
-        contentHost.addView(modeCard)
-
-        // Sliders
-        contentHost.addView(UiBuilders.sectionLabel(this, "Liquid Glass Optics", dark))
-        val opticsCard = UiBuilders.glassCard(this, dark)
-        opticsCard.addView(UiBuilders.sliderRow(this, "Blur Intensity", { "$it%" }, 0, 100, AppPrefs.blurIntensity, dark) {
-            AppPrefs.blurIntensity = it
-            refreshPreviewStyle()
-        })
-        opticsCard.addView(UiBuilders.sliderRow(this, "Glass Opacity", { "$it%" }, 15, 90, AppPrefs.glassOpacity, dark) {
-            AppPrefs.glassOpacity = it
-            refreshPreviewStyle()
-        })
-        opticsCard.addView(UiBuilders.sliderRow(this, "Card Corner Radius", { "${it} dp" }, 12, 36, AppPrefs.cardCornerDp, dark) {
-            AppPrefs.cardCornerDp = it
-            refreshPreviewStyle()
-        })
-        opticsCard.addView(UiBuilders.sliderRow(this, "Background Dim", { "$it%" }, 0, 60, AppPrefs.dimBehindPercent, dark) {
-            AppPrefs.dimBehindPercent = it
-        })
-        opticsCard.addView(UiBuilders.divider(this, dark))
-        opticsCard.addView(TextView(this).apply {
-            text = "Tint Preset"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(GlassHelper.primaryTextColor(dark))
-            setPadding(0, GlassHelper.dpInt(this@MainActivity, 4f), 0, GlassHelper.dpInt(this@MainActivity, 4f))
-        })
-        opticsCard.addView(
-            UiBuilders.chipRow(
-                this,
-                AppPrefs.GlassPreset.entries.map { it.id to it.label },
-                AppPrefs.glassPreset.id,
-                dark,
-                accent
-            ) { id ->
-                AppPrefs.glassPreset = AppPrefs.GlassPreset.fromId(id)
-                refreshPreviewStyle()
-            }
-        )
-        opticsCard.addView(UiBuilders.switchRow(
-            this,
-            "Dark Frosted Glass",
-            "Switch between Obsidian dark glass and Light glacier glass",
-            AppPrefs.darkGlass,
-            dark
-        ) { isDark ->
-            AppPrefs.darkGlass = isDark
-            auroraBackdrop.setDarkTheme(isDark)
-            topBarTitle.setTextColor(GlassHelper.primaryTextColor(isDark))
-            topBarSubtitle.setTextColor(GlassHelper.secondaryTextColor(isDark))
-            previewChip.setTextColor(GlassHelper.primaryTextColor(isDark))
-            previewChip.background = GlassHelper.makePillGlass(this, active = false, dark = isDark)
-            updateSystemBarsAppearance()
-            dockContainer.background = GlassHelper.makeCardGlass(
-                this, cornerDp = 30f, opacityPercent = if (isDark) 62 else 74, dark = isDark, elevated = true
-            )
-            rebuildDock()
-            renderCurrentTab()
-        })
-        contentHost.addView(opticsCard)
-
-        // Trigger Edge Controls
-        contentHost.addView(UiBuilders.sectionLabel(this, "Top-Edge Trigger Zone", dark))
-        val edgeCard = UiBuilders.glassCard(this, dark)
-        edgeCard.addView(
-            UiBuilders.chipRow(
-                this,
-                AppPrefs.EdgePosition.entries.map { it.id to it.label },
-                AppPrefs.edgePosition.id,
-                dark,
-                accent
-            ) { id ->
-                AppPrefs.edgePosition = AppPrefs.EdgePosition.fromId(id)
-            }
-        )
-        edgeCard.addView(UiBuilders.sliderRow(this, "Trigger Width", { "$it%" }, 25, 100, AppPrefs.triggerWidthPercent, dark) {
-            AppPrefs.triggerWidthPercent = it
-        })
-        edgeCard.addView(UiBuilders.sliderRow(this, "Trigger Height", { "${it} dp" }, 10, 36, AppPrefs.triggerHeightDp, dark) {
-            AppPrefs.triggerHeightDp = it
-        })
-        edgeCard.addView(UiBuilders.switchRow(
-            this,
-            "Show Edge Pill Hint",
-            "Subtle frosted handle at the top edge",
-            AppPrefs.showEdgePillHint,
-            dark
-        ) { AppPrefs.showEdgePillHint = it })
-        contentHost.addView(edgeCard)
-
-        // Extras
-        contentHost.addView(UiBuilders.sectionLabel(this, "Shade Features", dark))
-        val extraCard = UiBuilders.glassCard(this, dark)
-        extraCard.addView(UiBuilders.switchRow(
-            this,
-            "Quick Control Center",
-            "Wi-Fi, Data, Bluetooth, Torch, Rotate, DND & sliders",
-            AppPrefs.showQuickControls,
-            dark
-        ) { AppPrefs.showQuickControls = it })
-        extraCard.addView(UiBuilders.divider(this, dark))
-        extraCard.addView(UiBuilders.switchRow(
-            this,
-            "Show Media Notifications",
-            "Display active playback cards inside the shade",
-            AppPrefs.showMediaCard,
-            dark
-        ) { AppPrefs.showMediaCard = it })
-        extraCard.addView(UiBuilders.divider(this, dark))
-        extraCard.addView(UiBuilders.switchRow(
-            this,
-            "Haptic Feedback",
-            "Subtle tactile tick on pull & toggle taps",
-            AppPrefs.hapticsEnabled,
-            dark
-        ) { AppPrefs.hapticsEnabled = it })
-        extraCard.addView(UiBuilders.divider(this, dark))
-        extraCard.addView(UiBuilders.switchRow(
-            this,
-            "Auto-Start on Reboot",
-            "Restart edge trigger automatically after phone reboot",
-            AppPrefs.autoStartOnBoot,
-            dark
-        ) { AppPrefs.autoStartOnBoot = it })
-        contentHost.addView(extraCard)
-    }
-
-    // -------------------------------------------------------------------------
-    // TAB 3: NATIVE SHIZUKU TWEAKS
-    // -------------------------------------------------------------------------
-    private fun buildTweaksTab() {
-        val dark = AppPrefs.darkGlass
-        val accent = GlassHelper.resolveTintColor(this, AppPrefs.glassPreset)
-
-        // Honest technical banner
-        val note = UiBuilders.glassCard(this, dark, elevated = true)
-        note.addView(UiBuilders.badge(
-            this,
-            if (ShizukuBridge.isReady()) "SHIZUKU UID ${ShizukuBridge.getBoundUid()} ACTIVE" else "SHIZUKU REQUIRED",
-            if (ShizukuBridge.isReady()) Color.rgb(16, 185, 129) else Color.rgb(245, 158, 11),
-            dark
-        ))
-        note.addView(TextView(this).apply {
-            text = "What Shizuku can change (no root)"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            setTextColor(GlassHelper.primaryTextColor(dark))
-            setPadding(0, GlassHelper.dpInt(this@MainActivity, 10f), 0, 0)
-        })
-        note.addView(TextView(this).apply {
-            text = "Every tweak saves your exact previous value before writing, so Revert restores the original state (even deleting keys that did not exist). " +
-                "Note: read-only Vivo ROM flags (ro.*) inside SystemUI cannot be edited without root — that's why OriginGlass pairs these tweaks with its own live Liquid Glass Shade."
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+        noteCard.addView(TextView(this).apply {
+            text = "These flags unlock real built-in Gaussian blur & glow on OriginOS devices whose SystemUI still checks them. " +
+                "If your budget phone's firmware completely strips the OriginOS 7 liquid refraction shader inside closed SystemUI code (read-only ro.* flags), no non-root app can patch that APK — only root + LSPosed can. " +
+                "Use the Diag tab to scan your exact phone's hidden blur keys!"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f)
             setLineSpacing(GlassHelper.dp(this@MainActivity, 2.5f), 1f)
             setTextColor(GlassHelper.secondaryTextColor(dark))
             setPadding(0, GlassHelper.dpInt(this@MainActivity, 5f), 0, 0)
         })
-        contentHost.addView(note)
+        noteCard.addView(TextView(this).apply {
+            text = "100% Offline • No separate overlay • No INTERNET permission"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f)
+            setTextColor(Color.rgb(52, 211, 153))
+            setPadding(0, GlassHelper.dpInt(this@MainActivity, 10f), 0, 0)
+        })
+        contentHost.addView(noteCard)
+    }
 
-        contentHost.addView(UiBuilders.sectionLabel(this, "Reversible System Tweaks", dark))
+    private fun runApplyCore(reloadSystemUi: Boolean) {
+        busy = true
+        renderCurrentTab()
+        NativeBlurTweaks.applyCoreBlurPack(reloadSystemUi) { _, msg ->
+            busy = false
+            toast(msg)
+            refreshLiveValues()
+        }
+    }
 
+    // -------------------------------------------------------------------------
+    // TAB 2: TWEAKS (INDIVIDUAL CONTROLS + LOCK SCREEN GLASS FLAG)
+    // -------------------------------------------------------------------------
+    private fun buildTweaksTab() {
+        val dark = AppPrefs.darkGlass
+
+        contentHost.addView(UiBuilders.sectionLabel(this, "OriginOS System-Level Tweaks", dark))
         for (tweak in NativeBlurTweaks.ALL) {
-            contentHost.addView(buildTweakCard(tweak, dark, accent))
+            contentHost.addView(buildTweakCard(tweak, dark))
         }
 
-        val revertAll = UiBuilders.pillButton(this, "Revert All Tweaks to Original", primary = false, dark = dark) {
+        // Dedicated Lock Screen Clock Glass Flag
+        contentHost.addView(UiBuilders.sectionLabel(this, "Experimental • Lock Screen Glass", dark))
+        val lockCard = UiBuilders.glassCard(this, dark)
+        val lockGlassVal = liveValues[NativeBlurTweaks.SNAPSHOT_LOCK_GLASS]
+        lockCard.addView(
+            UiBuilders.badge(
+                this,
+                if (lockGlassVal == "1") "glass = 1" else "glass = ${lockGlassVal ?: "unknown"}",
+                if (lockGlassVal == "1") Color.rgb(16, 185, 129) else Color.rgb(245, 158, 11),
+                dark
+            )
+        )
+        lockCard.addView(TextView(this).apply {
+            text = "OriginOS Lock Screen Clock Glass"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(GlassHelper.primaryTextColor(dark))
+            setPadding(0, GlassHelper.dpInt(this@MainActivity, 8f), 0, 0)
+        })
+        lockCard.addView(TextView(this).apply {
+            text = "Reads your existing lock_screen_theme_id_os JSON, backs it up verbatim, and flips only time_view.glass → 1 without changing your font, layout, or colors."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f)
+            setTextColor(GlassHelper.secondaryTextColor(dark))
+            setPadding(0, GlassHelper.dpInt(this@MainActivity, 4f), 0, GlassHelper.dpInt(this@MainActivity, 10f))
+        })
+        val lRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val onBtn = UiBuilders.pillButton(this, "Enable Glass", primary = true, dark = dark) {
+            NativeBlurTweaks.toggleLockScreenGlassFlag(this, true) { _, msg ->
+                toast(msg)
+                refreshLiveValues()
+            }
+        }
+        onBtn.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = GlassHelper.dpInt(this@MainActivity, 8f)
+        }
+        val offBtn = UiBuilders.pillButton(this, "Disable (0)", primary = false, dark = dark) {
+            NativeBlurTweaks.toggleLockScreenGlassFlag(this, false) { _, msg ->
+                toast(msg)
+                refreshLiveValues()
+            }
+        }
+        offBtn.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        lRow.addView(onBtn)
+        lRow.addView(offBtn)
+        lockCard.addView(lRow)
+        contentHost.addView(lockCard)
+
+        // Revert All
+        val revertAll = UiBuilders.pillButton(this, "Revert All Changes to Original", primary = false, dark = dark) {
             if (!ShizukuBridge.isReady()) {
                 toast("Start Shizuku first")
                 return@pillButton
             }
-            var remaining = NativeBlurTweaks.ALL.size
-            for (t in NativeBlurTweaks.ALL) {
-                NativeBlurTweaks.revert(t) { _, _ ->
-                    remaining--
-                    if (remaining == 0) {
-                        toast("Reverted all tweaks!")
-                        renderCurrentTab()
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Revert All Settings")
+                .setMessage("Restores every modified setting back to its exact captured original value (or deletes absent keys).")
+                .setPositiveButton("Revert + Reload") { _, _ ->
+                    NativeBlurTweaks.revertAll(true) { _, msg ->
+                        toast(msg)
+                        refreshLiveValues()
                     }
                 }
-            }
+                .setNeutralButton("Revert Only") { _, _ ->
+                    NativeBlurTweaks.revertAll(false) { _, msg ->
+                        toast(msg)
+                        refreshLiveValues()
+                    }
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
         }
         revertAll.layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = GlassHelper.dpInt(this@MainActivity, 4f) }
+        ).apply { bottomMargin = GlassHelper.dpInt(this@MainActivity, 12f) }
         contentHost.addView(revertAll)
+
+        // Appearance Switch
+        val themeCard = UiBuilders.glassCard(this, dark)
+        themeCard.addView(
+            UiBuilders.switchRow(
+                this,
+                "Dark Glass App Theme",
+                "Switch OriginGlass app UI between Dark and Light glass",
+                AppPrefs.darkGlass,
+                dark
+            ) { isDark ->
+                AppPrefs.darkGlass = isDark
+                auroraBackdrop.setDarkTheme(isDark)
+                topBarTitle.setTextColor(GlassHelper.primaryTextColor(isDark))
+                topBarSubtitle.setTextColor(GlassHelper.secondaryTextColor(isDark))
+                dockContainer.background = GlassHelper.makeCardGlass(
+                    this, cornerDp = 30f, opacityPercent = if (isDark) 62 else 74, dark = isDark, elevated = true
+                )
+                updateSystemBarsAppearance()
+                rebuildDock()
+                renderCurrentTab()
+            }
+        )
+        contentHost.addView(themeCard)
     }
 
-    private fun buildTweakCard(tweak: TweakDef, dark: Boolean, accent: Int): View {
+    private fun buildTweakCard(tweak: SystemTweak, dark: Boolean): View {
         val card = UiBuilders.glassCard(this, dark)
-        card.addView(UiBuilders.badge(this, tweak.impactLabel, accent, dark))
+        val cur = liveValues[tweak.id]
+        val isActive = cur == tweak.targetValue
+
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        topRow.addView(UiBuilders.badge(this, tweak.impactLabel, GlassHelper.ORIGIN_BLUE, dark))
+        topRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
+        if (cur != null) {
+            topRow.addView(
+                UiBuilders.badge(
+                    this,
+                    if (isActive) "Active: $cur" else "Current: $cur",
+                    if (isActive) Color.rgb(16, 185, 129) else Color.rgb(148, 163, 184),
+                    dark
+                )
+            )
+        }
+        card.addView(topRow)
+
         card.addView(TextView(this).apply {
             text = tweak.title
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
@@ -837,81 +630,86 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, GlassHelper.dpInt(this@MainActivity, 8f), 0, 0)
         })
         card.addView(TextView(this).apply {
-            text = tweak.description
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            text = tweak.description + if (tweak.note.isNotBlank()) "\nNote: ${tweak.note}" else ""
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f)
             setTextColor(GlassHelper.secondaryTextColor(dark))
             setPadding(0, GlassHelper.dpInt(this@MainActivity, 4f), 0, 0)
         })
 
         val snapshot = AppPrefs.getSnapshot(tweak.id)
         val snapLabel = when {
-            snapshot == null -> "Original: not captured yet"
-            snapshot == AppPrefs.ABSENT_SENTINEL -> "Saved original: (absent key)"
-            else -> "Saved original: $snapshot"
+            snapshot == null -> "Original: not saved yet"
+            snapshot == AppPrefs.ABSENT_SENTINEL -> "Original: (absent)"
+            else -> "Original: $snapshot"
         }
         card.addView(TextView(this).apply {
             text = "${tweak.namespace}.${tweak.key} → ${tweak.targetValue}  |  $snapLabel"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.8f)
             typeface = Typeface.MONOSPACE
             setTextColor(GlassHelper.subtleTextColor(dark))
-            setPadding(0, GlassHelper.dpInt(this@MainActivity, 8f), 0, GlassHelper.dpInt(this@MainActivity, 10f))
+            setPadding(0, GlassHelper.dpInt(this@MainActivity, 7f), 0, GlassHelper.dpInt(this@MainActivity, 10f))
         })
 
-        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val applyBtn = UiBuilders.pillButton(this, "Apply", primary = true, dark = dark, accent = accent) {
-            NativeBlurTweaks.apply(tweak) { ok, msg ->
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val applyBtn = UiBuilders.pillButton(
+            this,
+            if (tweak.restartPackage != null) "Apply + Reload" else "Apply",
+            primary = true,
+            dark = dark
+        ) {
+            NativeBlurTweaks.applyTweak(tweak, restartAfter = tweak.restartPackage != null) { _, msg ->
                 toast(msg)
-                if (ok) renderCurrentTab()
+                refreshLiveValues()
             }
         }
-        applyBtn.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-            marginEnd = GlassHelper.dpInt(this@MainActivity, 8f)
+        applyBtn.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f).apply {
+            marginEnd = GlassHelper.dpInt(this@MainActivity, 6f)
         }
         val revertBtn = UiBuilders.pillButton(this, "Revert", primary = false, dark = dark) {
-            NativeBlurTweaks.revert(tweak) { ok, msg ->
+            NativeBlurTweaks.revertTweak(tweak, restartAfter = tweak.restartPackage != null) { _, msg ->
                 toast(msg)
-                if (ok) renderCurrentTab()
+                refreshLiveValues()
             }
         }
-        revertBtn.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-            marginEnd = GlassHelper.dpInt(this@MainActivity, 8f)
+        revertBtn.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f).apply {
+            marginEnd = GlassHelper.dpInt(this@MainActivity, 6f)
         }
         val cmdBtn = UiBuilders.pillButton(this, "Cmd", primary = false, dark = dark) {
+            val extra = if (tweak.restartPackage != null) "\n\nReload target:\nadb shell am force-stop ${tweak.restartPackage}" else ""
             MaterialAlertDialogBuilder(this)
                 .setTitle(tweak.title)
                 .setMessage(
-                    "Read first:\nadb shell ${tweak.readCommand}\n\n" +
-                        "Apply:\nadb shell ${tweak.applyCommand}\n\n" +
-                        "Revert:\nadb shell ${tweak.revertCommand()}"
+                    "Read:\nadb shell ${tweak.readCommand}\n\n" +
+                        "Apply (typed content URI):\nadb shell ${tweak.applyCommand}\n\n" +
+                        "Revert:\nadb shell ${tweak.revertCommand()}$extra"
                 )
                 .setPositiveButton("Close", null)
                 .show()
         }
-        btnRow.addView(applyBtn)
-        btnRow.addView(revertBtn)
-        btnRow.addView(cmdBtn)
-        card.addView(btnRow)
+        row.addView(applyBtn)
+        row.addView(revertBtn)
+        row.addView(cmdBtn)
+        card.addView(row)
         return card
     }
 
     // -------------------------------------------------------------------------
-    // TAB 4: DIAGNOSTICS (ORIGINOS 6)
+    // TAB 3: DIAGNOSTICS & KEY SCANNER
     // -------------------------------------------------------------------------
     private fun buildDiagTab() {
         val dark = AppPrefs.darkGlass
-        val accent = GlassHelper.resolveTintColor(this, AppPrefs.glassPreset)
         val info = DeviceDiagnostics.collect(this)
 
         val card = UiBuilders.glassCard(this, dark, elevated = true)
         card.addView(TextView(this).apply {
-            text = "Device & Blur Hardware"
+            text = "OriginOS 6 Device Diagnostics"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setTextColor(GlassHelper.primaryTextColor(dark))
         })
         card.addView(TextView(this).apply {
             text = info.toSummaryText().trim()
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.8f)
             typeface = Typeface.MONOSPACE
             setLineSpacing(GlassHelper.dp(this@MainActivity, 3f), 1f)
             setTextColor(GlassHelper.secondaryTextColor(dark))
@@ -920,12 +718,12 @@ class MainActivity : AppCompatActivity() {
         })
 
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val scanBtn = UiBuilders.pillButton(this, "Scan OriginOS Blur Keys", primary = true, dark = dark, accent = accent) {
+        val scanBtn = UiBuilders.pillButton(this, "Scan Blur Keys", primary = true, dark = dark) {
             if (!ShizukuBridge.isReady()) {
-                toast("Start Shizuku first to run read-only scan")
+                toast("Start Shizuku first to scan")
                 return@pillButton
             }
-            toast("Scanning device properties & settings...")
+            toast("Scanning system/secure/global & props...")
             ShizukuBridge.scanDeviceBlurKeys { result ->
                 lastScanOutput = result
                 AppPrefs.lastScanReport = result
@@ -944,9 +742,9 @@ class MainActivity : AppCompatActivity() {
                     appendLine(lastScanOutput)
                 }
             }
-            val cm = getSystemService(ClipboardManager::class.java)
-            cm?.setPrimaryClip(ClipData.newPlainText("OriginGlass Diagnostics", full))
-            toast("Diagnostics copied to clipboard")
+            getSystemService(ClipboardManager::class.java)
+                ?.setPrimaryClip(ClipData.newPlainText("OriginGlass Diagnostics", full))
+            toast("Diagnostics copied!")
         }
         row.addView(scanBtn)
         row.addView(copyBtn)
@@ -967,103 +765,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // -------------------------------------------------------------------------
-    // IN-APP LIVE BLUR PREVIEW (WORKS IMMEDIATELY WITHOUT PERMISSIONS)
-    // -------------------------------------------------------------------------
-    private fun showInAppBlurPreview() {
-        if (inAppPreviewOverlay != null) return
-        val dark = AppPrefs.darkGlass
-        val blurPx = (AppPrefs.blurIntensity * 0.45f).coerceIn(0f, 45f)
-
-        // Apply real hardware RenderEffect blur to the dashboard behind the preview!
-        if (blurPx > 0.5f && AppPrefs.blurMode != AppPrefs.BlurMode.TINT_ONLY) {
-            pageContainer.setRenderEffect(RenderEffect.createBlurEffect(blurPx, blurPx, Shader.TileMode.CLAMP))
-        }
-
-        val overlay = FrameLayout(this).apply {
-            val tint = GlassHelper.resolveTintColor(this@MainActivity, AppPrefs.glassPreset)
-            val base = if (dark) Color.rgb(7, 11, 22) else Color.rgb(225, 236, 255)
-            setBackgroundColor(ColorUtils.setAlphaComponent(ColorUtils.blendARGB(base, tint, 0.14f), 96))
-            setOnClickListener { dismissInAppPreview() }
-            alpha = 0f
-        }
-
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(
-                GlassHelper.dpInt(this@MainActivity, 18f),
-                topInsetPx + GlassHelper.dpInt(this@MainActivity, 28f),
-                GlassHelper.dpInt(this@MainActivity, 18f),
-                bottomInsetPx + GlassHelper.dpInt(this@MainActivity, 24f)
-            )
-        }
-
-        col.addView(TextView(this).apply {
-            text = "19:30"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 44f)
-            typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
-            setTextColor(GlassHelper.primaryTextColor(dark))
-        })
-        col.addView(TextView(this).apply {
-            text = "Live RenderEffect Preview • Tap anywhere to close"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setTextColor(GlassHelper.secondaryTextColor(dark))
-            setPadding(0, 0, 0, GlassHelper.dpInt(this@MainActivity, 20f))
-        })
-
-        for (demo in NotificationFeedService.createDemoNotifications()) {
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                background = GlassHelper.makeCardGlass(this@MainActivity, dark = dark, elevated = demo.isMedia)
-                val p = GlassHelper.dpInt(this@MainActivity, 15f)
-                setPadding(p, p, p, p)
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = GlassHelper.dpInt(this@MainActivity, 12f) }
-            }
-            card.addView(TextView(this).apply {
-                text = "${demo.appName} • ${demo.subText}"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                setTextColor(GlassHelper.secondaryTextColor(dark))
-            })
-            card.addView(TextView(this).apply {
-                text = demo.title
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setTextColor(GlassHelper.primaryTextColor(dark))
-                setPadding(0, GlassHelper.dpInt(this@MainActivity, 4f), 0, 0)
-            })
-            card.addView(TextView(this).apply {
-                text = demo.text
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setTextColor(GlassHelper.secondaryTextColor(dark))
-                setPadding(0, GlassHelper.dpInt(this@MainActivity, 3f), 0, 0)
-            })
-            col.addView(card)
-        }
-
-        overlay.addView(col, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT
-        ))
-        rootFrame.addView(overlay, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT
-        ))
-        inAppPreviewOverlay = overlay
-        overlay.animate().alpha(1f).setDuration(200).start()
-    }
-
-    private fun dismissInAppPreview() {
-        val ov = inAppPreviewOverlay ?: return
-        inAppPreviewOverlay = null
-        pageContainer.setRenderEffect(null)
-        ov.animate().alpha(0f).setDuration(170).withEndAction {
-            rootFrame.removeView(ov)
-        }.start()
-    }
-
     private fun handleShizukuAction(status: ShizukuBridge.Status) {
         when (status) {
             ShizukuBridge.Status.READY -> toast("Shizuku connected (uid ${ShizukuBridge.getBoundUid()})")
@@ -1076,9 +777,9 @@ class MainActivity : AppCompatActivity() {
             }
             ShizukuBridge.Status.NOT_INSTALLED -> {
                 MaterialAlertDialogBuilder(this)
-                    .setTitle("Install Shizuku (No Root)")
+                    .setTitle("Setup Shizuku (No Root)")
                     .setMessage(
-                        "1. Install Shizuku from Play Store or GitHub (shizuku.rikka.app).\n" +
+                        "1. Install Shizuku (shizuku.rikka.app).\n" +
                             "2. Settings → About phone → tap Software Version / Build Number 7 times.\n" +
                             "3. Developer options → Wireless debugging → ON.\n" +
                             "4. Open Shizuku → Start via Wireless debugging → pair once.\n" +
@@ -1090,20 +791,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun openOverlaySettings() {
-        val intent = Intent(
-            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-            Uri.parse("package:$packageName")
-        )
-        startActivitySafe(intent)
-    }
-
     private fun startActivitySafe(intent: Intent) {
-        try {
-            startActivity(intent)
-        } catch (_: Throwable) {
-            toast("Unable to open settings page on this ROM")
-        }
+        try { startActivity(intent) } catch (_: Throwable) { toast("Cannot open app") }
     }
 
     private fun toast(message: String) {

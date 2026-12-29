@@ -4,21 +4,25 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import com.originglass.blur.BuildConfig
 import com.originglass.blur.IShellService
-import com.originglass.blur.glass.StackBlur
 import rikka.shizuku.Shizuku
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
 
+data class ShellResult(
+    val exitCode: Int,
+    val output: String
+) {
+    val isSuccess: Boolean get() = exitCode == 0
+}
+
 object ShizukuBridge {
     const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
-    const val REQUEST_CODE = 4701
+    const val REQUEST_CODE = 4702
 
     enum class Status {
         NOT_INSTALLED,
@@ -142,11 +146,7 @@ object ShizukuBridge {
     }
 
     private fun computeStatus(): Status {
-        val binderAlive = try {
-            Shizuku.pingBinder()
-        } catch (_: Throwable) {
-            false
-        }
+        val binderAlive = try { Shizuku.pingBinder() } catch (_: Throwable) { false }
         if (!binderAlive) {
             return if (isShizukuInstalled()) Status.NOT_RUNNING else Status.NOT_INSTALLED
         }
@@ -215,53 +215,86 @@ object ShizukuBridge {
         }
     }
 
-    fun exec(command: String, callback: ((String) -> Unit)? = null) {
+    fun isReady(): Boolean = status == Status.READY && shellService?.asBinder()?.pingBinder() == true
+
+    private fun parseRaw(raw: String): ShellResult {
+        if (!raw.startsWith("EXIT=")) return ShellResult(-3, raw)
+        val nl = raw.indexOf('\n')
+        val codeStr = if (nl == -1) raw.removePrefix("EXIT=") else raw.substring(5, nl)
+        val body = if (nl == -1) "" else raw.substring(nl + 1).trim()
+        return ShellResult(codeStr.trim().toIntOrNull() ?: -3, body)
+    }
+
+    fun exec(command: String, callback: ((ShellResult) -> Unit)? = null) {
         executor.execute {
-            val svc = shellService
-            val result = if (svc != null && svc.asBinder().pingBinder()) {
-                try {
-                    svc.exec(command) ?: ""
-                } catch (t: Throwable) {
-                    "[error] ${t.message}"
-                }
-            } else {
-                "[shizuku-not-ready]"
-            }
+            val res = execBlocking(command)
             if (callback != null) {
-                mainHandler.post { callback(result) }
+                mainHandler.post { callback(res) }
             }
         }
     }
 
-    fun execBlocking(command: String): String {
-        val svc = shellService ?: return "[shizuku-not-ready]"
+    fun execBlocking(command: String): ShellResult {
+        val svc = shellService ?: return ShellResult(-10, "Shizuku not ready")
         return try {
-            if (!svc.asBinder().pingBinder()) "[shizuku-not-ready]" else (svc.exec(command) ?: "")
+            if (!svc.asBinder().pingBinder()) {
+                ShellResult(-10, "Shizuku binder disconnected")
+            } else {
+                parseRaw(svc.exec(command) ?: "")
+            }
         } catch (t: Throwable) {
-            "[error] ${t.message}"
+            ShellResult(-11, t.message ?: t.javaClass.simpleName)
         }
+    }
+
+    /**
+     * Reads a setting via `settings get`, falling back to `content query` for OEM keys
+     * that OriginOS hides from `settings get`.
+     */
+    fun readSettingBlocking(namespace: String, key: String): String? {
+        val res = execBlocking("settings get $namespace $key")
+        val clean = res.output.trim()
+        if (res.isSuccess && clean.isNotEmpty() && clean != "null") {
+            return clean
+        }
+        val queryRes = execBlocking("content query --uri content://settings/$namespace --where \"name='$key'\"")
+        if (queryRes.isSuccess && queryRes.output.contains("value=")) {
+            val match = Regex("value=([^,\\n]+)").find(queryRes.output)
+            val valStr = match?.groupValues?.getOrNull(1)?.trim()
+            if (!valStr.isNullOrEmpty() && valStr != "null" && valStr != "NULL") {
+                return valStr
+            }
+        }
+        return null
     }
 
     fun readSetting(namespace: String, key: String, callback: (String?) -> Unit) {
-        exec("settings get $namespace $key") { raw ->
-            val clean = raw.trim()
-            val value = if (clean.isEmpty() || clean == "null" || clean.startsWith("[")) null else clean
-            callback(value)
+        executor.execute {
+            val v = readSettingBlocking(namespace, key)
+            mainHandler.post { callback(v) }
         }
     }
 
-    fun putSetting(namespace: String, key: String, value: String, callback: ((Boolean, String) -> Unit)? = null) {
-        exec("settings put $namespace $key $value") { raw ->
-            val ok = !raw.startsWith("[error]") && !raw.startsWith("[timeout]") && !raw.startsWith("[shizuku-not-ready]")
-            callback?.invoke(ok, raw)
+    /**
+     * Writes a setting using `content insert` (with exact typed binding) for OriginOS compatibility,
+     * falling back to `settings put` if needed, and notifies observers when possible.
+     */
+    fun writeSettingBlocking(namespace: String, key: String, value: String, bindType: String = "s"): ShellResult {
+        val safeVal = value.replace("'", "'\\''")
+        val contentCmd = "content insert --uri content://settings/$namespace --bind name:s:$key --bind value:$bindType:'$safeVal'"
+        val r1 = execBlocking(contentCmd)
+        if (r1.isSuccess) {
+            // Poke observer safely without failing if settings put rejects OEM key.
+            execBlocking("settings put $namespace $key '$safeVal'")
+            return r1
         }
+        return execBlocking("settings put $namespace $key '$safeVal'")
     }
 
-    fun deleteSetting(namespace: String, key: String, callback: ((Boolean, String) -> Unit)? = null) {
-        exec("settings delete $namespace $key") { raw ->
-            val ok = !raw.startsWith("[error]") && !raw.startsWith("[timeout]") && !raw.startsWith("[shizuku-not-ready]")
-            callback?.invoke(ok, raw)
-        }
+    fun deleteSettingBlocking(namespace: String, key: String): ShellResult {
+        val r1 = execBlocking("settings delete $namespace $key")
+        if (r1.isSuccess) return r1
+        return execBlocking("content delete --uri content://settings/$namespace --where \"name='$key'\"")
     }
 
     fun scanDeviceBlurKeys(callback: (String) -> Unit) {
@@ -273,10 +306,20 @@ object ShizukuBridge {
             }
             val sb = StringBuilder()
             try {
+                sb.appendLine("== Active Target Keys ==")
+                for ((ns, key) in listOf(
+                    "system" to "realtime_blur_state",
+                    "secure" to "launcher_widget_support_blur",
+                    "global" to "disable_window_blurs",
+                    "global" to "accessibility_reduce_transparency"
+                )) {
+                    sb.appendLine("$ns.$key = ${readSettingBlocking(ns, key) ?: "(absent)"}")
+                }
+                sb.appendLine()
                 sb.appendLine("== Props ==")
                 val props = svc.readPropsFiltered()
                 sb.appendLine(if (props.isBlank()) "(no matching props)" else props)
-                for (ns in listOf("global", "system", "secure")) {
+                for (ns in listOf("system", "secure", "global")) {
                     sb.appendLine()
                     sb.appendLine("== settings $ns ==")
                     val dump = svc.readSettingsDump(ns)
@@ -290,39 +333,11 @@ object ShizukuBridge {
         }
     }
 
-    /**
-     * Captures a single transient frame in RAM via Shizuku and applies fast StackBlur.
-     * Used as fallback on budget OriginOS 6 phones where SurfaceFlinger blocks FLAG_BLUR_BEHIND.
-     */
-    fun captureBlurredBackdrop(blurRadius: Int, callback: (Bitmap?) -> Unit) {
-        executor.execute {
-            val svc = shellService
-            if (svc == null || !svc.asBinder().pingBinder()) {
-                mainHandler.post { callback(null) }
-                return@execute
-            }
-            val bmp = try {
-                val bytes = svc.captureScreenRaw(14)
-                if (bytes == null || bytes.isEmpty()) {
-                    null
-                } else {
-                    val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                    if (decoded == null) {
-                        null
-                    } else {
-                        val mutable = decoded.copy(Bitmap.Config.ARGB_8888, true)
-                        decoded.recycle()
-                        val effectiveRadius = (blurRadius.coerceIn(4, 30))
-                        StackBlur.blurInPlace(mutable, effectiveRadius)
-                        mutable
-                    }
-                }
-            } catch (_: Throwable) {
-                null
-            }
-            mainHandler.post { callback(bmp) }
-        }
+    fun runAsync(work: () -> Unit) {
+        executor.execute(work)
     }
 
-    fun isReady(): Boolean = status == Status.READY && shellService?.asBinder()?.pingBinder() == true
+    fun postMain(work: () -> Unit) {
+        mainHandler.post(work)
+    }
 }

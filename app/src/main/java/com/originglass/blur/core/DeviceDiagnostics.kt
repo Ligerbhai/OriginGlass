@@ -20,21 +20,25 @@ data class DeviceInfo(
     val totalRamGb: String,
     val refreshRateHz: Int,
     val crossWindowBlurEnabled: Boolean,
+    val realtimeBlurSetting: String,
+    val widgetBlurSetting: String,
     val disableWindowBlursSetting: String,
     val reduceTransparencySetting: String,
     val shizukuStatus: ShizukuBridge.Status,
     val shizukuUid: Int
 ) {
     fun toSummaryText(): String = buildString {
-        appendLine("OriginGlass Device Diagnostics")
+        appendLine("OriginGlass v2.0 Diagnostics")
         appendLine("Device: $manufacturer $model")
         appendLine("Android: $androidVersion (API $sdkInt)")
         appendLine("ROM / OriginOS: $originOsBuild")
         appendLine("SoC / Hardware: $socHardware")
         appendLine("RAM: $totalRamGb GB | Peak Refresh: ${refreshRateHz}Hz")
-        appendLine("Cross-Window Blur Supported & Active: $crossWindowBlurEnabled")
-        appendLine("settings global disable_window_blurs: $disableWindowBlursSetting")
-        appendLine("settings global accessibility_reduce_transparency: $reduceTransparencySetting")
+        appendLine("Cross-Window Blur Active: $crossWindowBlurEnabled")
+        appendLine("system.realtime_blur_state: $realtimeBlurSetting")
+        appendLine("secure.launcher_widget_support_blur: $widgetBlurSetting")
+        appendLine("global.disable_window_blurs: $disableWindowBlursSetting")
+        appendLine("global.accessibility_reduce_transparency: $reduceTransparencySetting")
         appendLine("Shizuku: ${shizukuStatus.name} (uid=$shizukuUid)")
     }
 }
@@ -52,20 +56,14 @@ object DeviceDiagnostics {
         val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
         val peakHz = display?.supportedModes?.maxOfOrNull { it.refreshRate }?.toInt() ?: 60
 
-        val crossWindowBlur = try {
-            wm?.isCrossWindowBlurEnabled == true
-        } catch (_: Throwable) {
-            false
-        }
+        val crossWindowBlur = try { wm?.isCrossWindowBlurEnabled == true } catch (_: Throwable) { false }
 
-        val disableBlurs = try {
-            Settings.Global.getString(context.contentResolver, "disable_window_blurs") ?: "not set"
-        } catch (_: Throwable) {
-            "unknown"
-        }
-
-        val reduceTransp = try {
-            Settings.Global.getString(context.contentResolver, "accessibility_reduce_transparency") ?: "not set"
+        fun readSys(ns: String, key: String): String = try {
+            when (ns) {
+                "system" -> Settings.System.getString(context.contentResolver, key)
+                "secure" -> Settings.Secure.getString(context.contentResolver, key)
+                else -> Settings.Global.getString(context.contentResolver, key)
+            } ?: "not set"
         } catch (_: Throwable) {
             "unknown"
         }
@@ -75,8 +73,7 @@ object DeviceDiagnostics {
             .ifBlank { Build.DISPLAY }
 
         val soc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            "${Build.SOC_MANUFACTURER} ${Build.SOC_MODEL}".trim()
-                .ifBlank { Build.HARDWARE }
+            "${Build.SOC_MANUFACTURER} ${Build.SOC_MODEL}".trim().ifBlank { Build.HARDWARE }
         } else {
             Build.HARDWARE
         }
@@ -91,20 +88,20 @@ object DeviceDiagnostics {
             totalRamGb = ramGb,
             refreshRateHz = peakHz,
             crossWindowBlurEnabled = crossWindowBlur,
-            disableWindowBlursSetting = disableBlurs,
-            reduceTransparencySetting = reduceTransp,
+            realtimeBlurSetting = readSys("system", "realtime_blur_state"),
+            widgetBlurSetting = readSys("secure", "launcher_widget_support_blur"),
+            disableWindowBlursSetting = readSys("global", "disable_window_blurs"),
+            reduceTransparencySetting = readSys("global", "accessibility_reduce_transparency"),
             shizukuStatus = ShizukuBridge.status,
             shizukuUid = ShizukuBridge.getBoundUid()
         )
     }
 
-    private fun readSystemProp(key: String): String {
-        return try {
-            val clazz = Class.forName("android.os.SystemProperties")
-            val method = clazz.getMethod("get", String::class.java, String::class.java)
-            (method.invoke(null, key, "") as? String)?.trim() ?: ""
-        } catch (_: Throwable) {
-            ""
-        }
+    private fun readSystemProp(key: String): String = try {
+        val clazz = Class.forName("android.os.SystemProperties")
+        val method = clazz.getMethod("get", String::class.java, String::class.java)
+        (method.invoke(null, key, "") as? String)?.trim() ?: ""
+    } catch (_: Throwable) {
+        ""
     }
 }
